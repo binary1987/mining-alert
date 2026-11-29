@@ -1,0 +1,46 @@
+name: Mining Alert
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe:
+        description: "Solo comprobar las APIs (no envia nada ni guarda estado)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mining-alert
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Probe de APIs
+        if: ${{ inputs.probe }}
+        run: python3 mining_alert.py --probe
+
+      - name: Comprobar rentabilidad BTC vs BCH
+        if: ${{ !inputs.probe }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 mining_alert.py
+
+      - name: Guardar estado
+        if: ${{ !inputs.probe }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add mining_state.json 2>/dev/null || true
+          git diff --cached --quiet || (git commit -m "Update mining state" && git pull --rebase && git push)
