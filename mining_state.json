@@ -2,8 +2,11 @@
  "current": "BCH",
  "samples": [
   1.0574,
-  1.1595
+  1.1595,
+  0.3166
  ],
  "fails": 0,
- "fail_alerted": false
+ "fail_alerted": false,
+ "pinned_id": 1444,
+ "pin_bootstrap": true
 }
