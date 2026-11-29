@@ -49,6 +49,7 @@ MAX_SAMPLES_KEPT = 48
 FAILS_BEFORE_ALERT = 6      # fallos de datos seguidos antes de avisar por Telegram
 
 MINER_THS = 580.0           # solo para mostrar la diferencia estimada en BTC/dia
+SHORT_MESSAGES = True       # True: el aviso es solo "Mina BTC" / "Mina BCH". False: con ventaja y cifras
 
 TWO_32 = 2 ** 32
 UA = {"User-Agent": "mining-alert/1.0"}
@@ -239,6 +240,8 @@ def send_telegram(msg, retries=3):
 
 def build_message(new_state, change_from, avg, last, btc, bch, initial=False, head=None):
     diff_btc_day = abs(bch - btc) * MINER_THS
+    if SHORT_MESSAGES:
+        return f"⛏️ Mina {new_state}"
     if head:
         pass
     elif initial:
