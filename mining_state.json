@@ -1,5 +1,5 @@
 {
- "current": "BCH",
+ "current": "BTC",
  "samples": [
   1.0574,
   1.1595,
@@ -7,10 +7,11 @@
   0.21,
   -0.4749,
   -0.2029,
-  0.5057
+  0.5057,
+  -0.2606
  ],
  "fails": 0,
  "fail_alerted": false,
- "pinned_id": 1444,
+ "pinned_id": 1453,
  "pin_bootstrap": true
 }
