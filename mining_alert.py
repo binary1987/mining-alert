@@ -135,7 +135,6 @@ def bch_btc_price_kraken():
 def gather_inputs():
     btc_diff, s1 = first_ok("dificultad BTC", [
         ("mempool.space", btc_difficulty_mempool),
-        ("blockchain.info", btc_difficulty_blockchain),
         ("blockchair", btc_difficulty_blockchair),
     ])
     btc_reward, s2 = first_ok("recompensa BTC", [
