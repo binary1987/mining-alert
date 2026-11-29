@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from statistics import median
+from zoneinfo import ZoneInfo
 
 # ---------------- Configuracion ----------------
 STATE_FILE = "mining_state.json"
@@ -196,6 +197,8 @@ def load_state():
     s.setdefault("samples", [])
     s.setdefault("fails", 0)
     s.setdefault("fail_alerted", False)
+    s.setdefault("pinned_id", None)
+    s.setdefault("pin_bootstrap", False)
     return s
 
 
@@ -210,14 +213,18 @@ def send_telegram(msg, retries=3):
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         print("Sin credenciales de Telegram, mensaje no enviado:\n" + msg)
-        return
+        return None
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode()
     last = None
     for attempt in range(1, retries + 1):
         try:
-            urllib.request.urlopen(url, data=data, timeout=20)
-            return
+            with urllib.request.urlopen(url, data=data, timeout=20) as r:
+                body = r.read().decode()
+            try:
+                return json.loads(body)["result"]["message_id"]
+            except Exception:
+                return None
         except urllib.error.HTTPError as e:
             if e.code != 429 and e.code < 500:
                 raise
@@ -230,9 +237,11 @@ def send_telegram(msg, retries=3):
     raise last
 
 
-def build_message(new_state, change_from, avg, last, btc, bch, initial=False):
+def build_message(new_state, change_from, avg, last, btc, bch, initial=False, head=None):
     diff_btc_day = abs(bch - btc) * MINER_THS
-    if initial:
+    if head:
+        pass
+    elif initial:
         head = f"⛏️ Estado inicial: mejor minar {new_state}"
     elif new_state == "BCH":
         head = "⛏️ Mina BCH"
@@ -244,8 +253,46 @@ def build_message(new_state, change_from, avg, last, btc, bch, initial=False):
         f"BTC {btc * MINER_THS:.6f} vs BCH {bch * MINER_THS:.6f} BTC/dia ({MINER_THS:.0f} TH/s)",
         f"Diferencia: {diff_btc_day:.6f} BTC/dia",
         f"(BCH ya con -{CONVERSION_FEE * 100:.1f}% de conversion)",
+        f"{datetime.now(ZoneInfo('Europe/Madrid')):%d/%m %H:%M}",
     ]
     return "\n".join(lines)
+
+
+# ---------------- Mensaje fijado ----------------
+def tg_call(method, **params):
+    """Llamada a la API de Telegram. No imprime la URL (lleva el token)."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = urllib.parse.urlencode(params).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=UA), timeout=20) as r:
+            return json.loads(r.read().decode())["result"]
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Telegram {method}: HTTP {e.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise RuntimeError(f"Telegram {method}: {type(e).__name__}") from None
+
+
+def pin_recommendation(state, message_id):
+    """
+    Fija el mensaje de la recomendacion actual arriba del chat y desfija el
+    anterior (el que fijo este mismo bot). Si algo falla no rompe el bot: el
+    aviso ya salio y solo se pierde el fijado.
+    """
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if not message_id or not chat_id or not os.environ.get("TELEGRAM_BOT_TOKEN"):
+        return
+    old = state.get("pinned_id")
+    if old and old != message_id:
+        try:
+            tg_call("unpinChatMessage", chat_id=chat_id, message_id=old)
+        except Exception as e:
+            print(f"Aviso: no se pudo desfijar el mensaje anterior ({e})")
+    try:
+        tg_call("pinChatMessage", chat_id=chat_id, message_id=message_id, disable_notification="true")
+        state["pinned_id"] = message_id
+    except Exception as e:
+        print(f"Aviso: no se pudo fijar el mensaje ({e})")
 
 
 # ---------------- Main ----------------
@@ -314,8 +361,18 @@ def main():
         msg = build_message(new_state, state["current"], avg, state["samples"], btc, bch, initial=initial)
         print("AVISO:\n" + msg)
         if not dry:
-            send_telegram(msg)
+            pin_recommendation(state, send_telegram(msg))
+            state["pin_bootstrap"] = True
         state["current"] = new_state
+    elif state["current"] and not state.get("pin_bootstrap"):
+        # Una sola vez: si ya habia recomendacion pero nunca se fijo nada,
+        # se manda el estado actual y se fija, para tener el mensaje arriba.
+        msg = build_message(state["current"], None, avg, state["samples"], btc, bch,
+                            head=f"⛏️ Estado actual: mina {state['current']}")
+        print("FIJADO INICIAL:\n" + msg)
+        if not dry:
+            pin_recommendation(state, send_telegram(msg))
+            state["pin_bootstrap"] = True
 
     if not dry:
         save_state(state)
