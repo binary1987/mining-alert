@@ -3,7 +3,8 @@
  "samples": [
   1.0574,
   1.1595,
-  0.3166
+  0.3166,
+  0.21
  ],
  "fails": 0,
  "fail_alerted": false,
