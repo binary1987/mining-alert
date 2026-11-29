@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""
+mining-alert: avisa de cuando conviene minar BTC o BCH (mismo hardware SHA-256).
+
+Compara los BTC/dia por TH/s de cada coin, como hace WhatToMine:
+    ingresos = bloques/dia por TH/s x recompensa media por bloque
+    bloques/dia por TH/s = 1e12 * 86400 / (dificultad * 2^32)
+BCH se pasa a BTC con el precio BCH/BTC y se le descuenta la comision de la
+conversion automatica de ViaBTC (~0,2%). La electricidad se cancela porque la
+maquina es la misma.
+
+Decision con banda muerta (histeresis) y mediana de las ultimas muestras, porque
+la dificultad de BCH se ajusta bloque a bloque y es ruidosa:
+  - Si se esta en BTC: pasa a BCH cuando la ventaja (mediana) >= ENTER_BCH_PCT.
+  - Si se esta en BCH: vuelve a BTC cuando la ventaja (mediana) <= EXIT_BCH_PCT.
+La mediana ignora picos aislados de una sola muestra.
+Entre ambos umbrales no avisa.
+
+Uso:
+    python3 mining_alert.py            # ejecucion normal (la del workflow)
+    python3 mining_alert.py --dry-run  # no envia Telegram ni guarda estado
+    python3 mining_alert.py --probe    # comprueba cada API y sale
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from statistics import median
+
+# ---------------- Configuracion ----------------
+STATE_FILE = "mining_state.json"
+
+CONVERSION_FEE = 0.002      # ViaBTC auto-conversion BCH->BTC (~0,2% segun tu historial)
+BTC_POOL_FEE = 0.0          # comision de la pool minando BTC (revisar en ViaBTC)
+BCH_POOL_FEE = 0.0          # comision de la pool minando BCH (revisar en ViaBTC)
+BCH_BLOCK_SUBSIDY = 3.125   # BCH tras el halving de 2024. Revisar en el siguiente (~2028)
+BTC_REWARD_BLOCKS = 144     # ventana (~1 dia) para la recompensa media de BTC incl. fees
+
+ENTER_BCH_PCT = 1.0         # BCH debe superar a BTC en >= 1% (tras comisiones) para avisar
+EXIT_BCH_PCT = 0.2          # vuelve a BTC cuando la ventaja de BCH baja de 0,2%
+SMOOTH_SAMPLES = 6          # muestras horarias para la mediana (~6 h)
+MIN_SAMPLES = 3             # minimas muestras antes de poder cambiar de recomendacion
+MAX_SAMPLES_KEPT = 48
+FAILS_BEFORE_ALERT = 6      # fallos de datos seguidos antes de avisar por Telegram
+
+MINER_THS = 580.0           # solo para mostrar la diferencia estimada en BTC/dia
+
+TWO_32 = 2 ** 32
+UA = {"User-Agent": "mining-alert/1.0"}
+
+
+# ---------------- Red ----------------
+def http_get(url, timeout=20, retries=3, retry_delay=5):
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read().decode()
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500:
+                raise
+            last = e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+        print(f"Aviso: fallo GET {url} (intento {attempt}/{retries}): {last}")
+        if attempt < retries:
+            time.sleep(retry_delay * attempt)
+    raise last
+
+
+def get_json(url, **kw):
+    return json.loads(http_get(url, **kw))
+
+
+def first_ok(label, fetchers):
+    """Prueba cada fuente en orden y devuelve (valor, nombre_fuente)."""
+    errors = []
+    for name, fn in fetchers:
+        try:
+            return fn(), name
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+            print(f"Aviso: {label} fallo con {name} ({e})")
+    raise RuntimeError(f"{label}: todas las fuentes fallaron -> " + " | ".join(errors))
+
+
+# ---------------- Fuentes de datos ----------------
+def btc_difficulty_mempool():
+    d = get_json("https://mempool.space/api/v1/mining/hashrate/3d")
+    return float(d["currentDifficulty"])
+
+
+def btc_difficulty_blockchain():
+    return float(http_get("https://blockchain.info/q/getdifficulty").strip())
+
+
+def btc_difficulty_blockchair():
+    d = get_json("https://api.blockchair.com/bitcoin/stats")
+    return float(d["data"]["difficulty"])
+
+
+def btc_avg_reward_mempool():
+    """Recompensa media por bloque (subsidio + comisiones) en BTC, ultimos ~144 bloques."""
+    d = get_json(f"https://mempool.space/api/v1/mining/reward-stats/{BTC_REWARD_BLOCKS}")
+    blocks = int(d["endBlock"]) - int(d["startBlock"]) + 1
+    return float(d["totalReward"]) / blocks / 1e8
+
+
+def btc_avg_reward_fallback():
+    """Sin mempool.space: subsidio actual + sin comisiones (conservador)."""
+    return 3.125
+
+
+def bch_difficulty_blockchair():
+    d = get_json("https://api.blockchair.com/bitcoin-cash/stats")
+    return float(d["data"]["difficulty"])
+
+
+def bch_btc_price_coingecko():
+    d = get_json("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin-cash&vs_currencies=btc")
+    return float(d["bitcoin-cash"]["btc"])
+
+
+def bch_btc_price_kraken():
+    d = get_json("https://api.kraken.com/0/public/Ticker?pair=BCHXBT")
+    res = next(iter(d["result"].values()))
+    return float(res["c"][0])
+
+
+def gather_inputs():
+    btc_diff, s1 = first_ok("dificultad BTC", [
+        ("mempool.space", btc_difficulty_mempool),
+        ("blockchain.info", btc_difficulty_blockchain),
+        ("blockchair", btc_difficulty_blockchair),
+    ])
+    btc_reward, s2 = first_ok("recompensa BTC", [
+        ("mempool.space", btc_avg_reward_mempool),
+        ("subsidio fijo", btc_avg_reward_fallback),
+    ])
+    bch_diff, s3 = first_ok("dificultad BCH", [("blockchair", bch_difficulty_blockchair)])
+    price, s4 = first_ok("precio BCH/BTC", [
+        ("coingecko", bch_btc_price_coingecko),
+        ("kraken", bch_btc_price_kraken),
+    ])
+    return {
+        "btc_diff": btc_diff, "btc_reward": btc_reward,
+        "bch_diff": bch_diff, "bch_btc_price": price,
+        "sources": f"BTC dif:{s1} rec:{s2} | BCH dif:{s3} | precio:{s4}",
+    }
+
+
+# ---------------- Calculo ----------------
+def revenue_btc_per_th_day(diff, reward):
+    return 1e12 * 86400 / (diff * TWO_32) * reward
+
+
+def compute_margin(inp):
+    """Ventaja de BCH sobre BTC en %, tras comisiones de pool y conversion."""
+    btc = revenue_btc_per_th_day(inp["btc_diff"], inp["btc_reward"]) * (1 - BTC_POOL_FEE)
+    bch = (revenue_btc_per_th_day(inp["bch_diff"], BCH_BLOCK_SUBSIDY)
+           * inp["bch_btc_price"] * (1 - BCH_POOL_FEE) * (1 - CONVERSION_FEE))
+    return (bch / btc - 1) * 100, btc, bch
+
+
+# ---------------- Decision (pura, testeable) ----------------
+def decide(current, samples):
+    """
+    current: 'BTC' | 'BCH' | None. samples: lista de margenes (% a favor de BCH).
+    Devuelve (nuevo_estado, cambio: bool).
+    """
+    recent = samples[-SMOOTH_SAMPLES:]
+    avg = median(recent)
+    if current is None:
+        return ("BCH" if avg >= ENTER_BCH_PCT else "BTC"), True
+    if len(recent) < MIN_SAMPLES:
+        return current, False
+    if current == "BTC" and avg >= ENTER_BCH_PCT and samples[-1] >= ENTER_BCH_PCT:
+        return "BCH", True
+    if current == "BCH" and avg <= EXIT_BCH_PCT:
+        return "BTC", True
+    return current, False
+
+
+# ---------------- Estado ----------------
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            s = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        s = {}
+    s.setdefault("current", None)
+    s.setdefault("samples", [])
+    s.setdefault("fails", 0)
+    s.setdefault("fail_alerted", False)
+    return s
+
+
+def save_state(s):
+    with open(STATE_FILE, "w") as f:
+        json.dump(s, f, indent=1)
+
+
+# ---------------- Telegram ----------------
+def send_telegram(msg, retries=3):
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        print("Sin credenciales de Telegram, mensaje no enviado:\n" + msg)
+        return
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode()
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            urllib.request.urlopen(url, data=data, timeout=20)
+            return
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500:
+                raise
+            last = e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+        print(f"Aviso: fallo al enviar a Telegram (intento {attempt}/{retries}): {last}")
+        if attempt < retries:
+            time.sleep(3 * attempt)
+    raise last
+
+
+def build_message(new_state, change_from, avg, last, btc, bch, initial=False):
+    diff_btc_day = abs(bch - btc) * MINER_THS
+    if initial:
+        head = f"⛏️ Estado inicial: mejor minar {new_state}"
+    elif new_state == "BCH":
+        head = "⛏️ Mina BCH"
+    else:
+        head = "⛏️ Vuelve a BTC"
+    lines = [
+        head,
+        f"Ventaja de BCH sobre BTC: {avg:+.1f}% (mediana {min(len(last), SMOOTH_SAMPLES)}h), ahora {last[-1]:+.1f}%",
+        f"BTC {btc * MINER_THS:.6f} vs BCH {bch * MINER_THS:.6f} BTC/dia ({MINER_THS:.0f} TH/s)",
+        f"Diferencia: {diff_btc_day:.6f} BTC/dia",
+        f"(BCH ya con -{CONVERSION_FEE * 100:.1f}% de conversion)",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------- Main ----------------
+def probe():
+    print("== Probe de APIs ==")
+    ok = True
+    for name, fn in [
+        ("BTC dificultad mempool.space", btc_difficulty_mempool),
+        ("BTC dificultad blockchain.info", btc_difficulty_blockchain),
+        ("BTC dificultad blockchair", btc_difficulty_blockchair),
+        ("BTC recompensa media mempool.space", btc_avg_reward_mempool),
+        ("BCH dificultad blockchair", bch_difficulty_blockchair),
+        ("BCH/BTC precio coingecko", bch_btc_price_coingecko),
+        ("BCH/BTC precio kraken", bch_btc_price_kraken),
+    ]:
+        try:
+            print(f"OK   {name}: {fn()}")
+        except Exception as e:
+            ok = False
+            print(f"FAIL {name}: {e}")
+    try:
+        inp = gather_inputs()
+        m, btc, bch = compute_margin(inp)
+        print(f"\nCalculo completo: ventaja BCH {m:+.2f}% | BTC {btc*MINER_THS:.6f} | BCH {bch*MINER_THS:.6f} BTC/dia ({MINER_THS:.0f} TH/s)")
+        print("Fuentes:", inp["sources"])
+        print("Compara con WhatToMine: BTC ~", f"{btc*MINER_THS:.6f}", "BTC/dia.")
+    except Exception as e:
+        ok = False
+        print(f"\nFAIL calculo completo: {e}")
+    return 0 if ok else 1
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    if "--probe" in sys.argv:
+        sys.exit(probe())
+
+    state = load_state()
+    try:
+        inp = gather_inputs()
+    except Exception as e:
+        state["fails"] += 1
+        print(f"Datos no disponibles ({state['fails']} seguidos): {e}")
+        if state["fails"] >= FAILS_BEFORE_ALERT and not state["fail_alerted"] and not dry:
+            send_telegram(f"⚠️ mining-alert: {state['fails']} ejecuciones seguidas sin poder leer datos de dificultad o precio.")
+            state["fail_alerted"] = True
+        if not dry:
+            save_state(state)
+        return
+
+    state["fails"] = 0
+    state["fail_alerted"] = False
+
+    margin, btc, bch = compute_margin(inp)
+    state["samples"].append(round(margin, 4))
+    state["samples"] = state["samples"][-MAX_SAMPLES_KEPT:]
+    recent = state["samples"][-SMOOTH_SAMPLES:]
+    avg = median(recent)
+
+    print(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC | ventaja BCH {margin:+.2f}% | mediana {avg:+.2f}% | actual: {state['current']}")
+    print("Fuentes:", inp["sources"])
+
+    new_state, changed = decide(state["current"], state["samples"])
+    if changed:
+        initial = state["current"] is None
+        msg = build_message(new_state, state["current"], avg, state["samples"], btc, bch, initial=initial)
+        print("AVISO:\n" + msg)
+        if not dry:
+            send_telegram(msg)
+        state["current"] = new_state
+
+    if not dry:
+        save_state(state)
+
+
+if __name__ == "__main__":
+    main()
