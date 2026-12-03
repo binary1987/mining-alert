@@ -46,6 +46,7 @@ EXIT_BCH_PCT = 0.2          # vuelve a BTC cuando la ventaja de BCH baja de 0,2%
 SMOOTH_SAMPLES = 6          # muestras horarias para la mediana (~6 h)
 MIN_SAMPLES = 3             # minimas muestras antes de poder cambiar de recomendacion
 MAX_SAMPLES_KEPT = 48
+MAX_PLAUSIBLE_MARGIN_PCT = 25.0  # un margen BCH/BTC mayor (en valor absoluto) se toma como dato erroneo de alguna API
 FAILS_BEFORE_ALERT = 6      # fallos de datos seguidos antes de avisar por Telegram
 
 MINER_THS = 580.0           # solo para mostrar la diferencia estimada en BTC/dia
@@ -95,10 +96,6 @@ def first_ok(label, fetchers):
 def btc_difficulty_mempool():
     d = get_json("https://mempool.space/api/v1/mining/hashrate/3d")
     return float(d["currentDifficulty"])
-
-
-def btc_difficulty_blockchain():
-    return float(http_get("https://blockchain.info/q/getdifficulty").strip())
 
 
 def btc_difficulty_blockchair():
@@ -325,7 +322,6 @@ def probe():
     ok = True
     for name, fn in [
         ("BTC dificultad mempool.space", btc_difficulty_mempool),
-        ("BTC dificultad blockchain.info", btc_difficulty_blockchain),
         ("BTC dificultad blockchair", btc_difficulty_blockchair),
         ("BTC recompensa media mempool.space", btc_avg_reward_mempool),
         ("BCH dificultad blockchair", bch_difficulty_blockchair),
@@ -357,6 +353,11 @@ def main():
     state = load_state()
     try:
         inp = gather_inputs()
+        margin, btc, bch = compute_margin(inp)
+        if abs(margin) > MAX_PLAUSIBLE_MARGIN_PCT:
+            raise RuntimeError(
+                f"margen BCH/BTC irreal ({margin:+.1f}%), probable dato erróneo de una API. {inp['sources']}"
+            )
     except Exception as e:
         state["fails"] += 1
         print(f"Datos no disponibles ({state['fails']} seguidos): {e}")
@@ -370,7 +371,6 @@ def main():
     state["fails"] = 0
     state["fail_alerted"] = False
 
-    margin, btc, bch = compute_margin(inp)
     state["samples"].append(round(margin, 4))
     state["samples"] = state["samples"][-MAX_SAMPLES_KEPT:]
     recent = state["samples"][-SMOOTH_SAMPLES:]
