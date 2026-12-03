@@ -148,6 +148,12 @@ def gather_inputs():
         ("coingecko", bch_btc_price_coingecko),
         ("kraken", bch_btc_price_kraken),
     ])
+    # Un cero o un valor negativo de una API (error raro de la fuente) no es un
+    # dato valido: se trata como fallo de datos y no como un calculo roto.
+    for label, value in (("dificultad BTC", btc_diff), ("recompensa BTC", btc_reward),
+                         ("dificultad BCH", bch_diff), ("precio BCH/BTC", price)):
+        if not value > 0:
+            raise RuntimeError(f"{label} no válida ({value})")
     return {
         "btc_diff": btc_diff, "btc_reward": btc_reward,
         "bch_diff": bch_diff, "bch_btc_price": price,
@@ -189,23 +195,38 @@ def decide(current, samples):
 
 # ---------------- Estado ----------------
 def load_state():
-    try:
-        with open(STATE_FILE) as f:
-            s = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        s = {}
+    """
+    Estado guardado. Si no existe es la primera vez; si existe pero esta
+    vacio, corrupto o no es un diccionario se avisa en el log y se empieza de
+    cero (volvera a mandar el "estado inicial" y reconstruye las muestras).
+    """
+    s = {}
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE) as f:
+                s = json.load(f)
+            if not isinstance(s, dict):
+                raise ValueError(f"se esperaba un diccionario y es {type(s).__name__}")
+        except ValueError as e:
+            print(f"Aviso: {STATE_FILE} está corrupto ({e}), se empieza de cero")
+            s = {}
     s.setdefault("current", None)
     s.setdefault("samples", [])
     s.setdefault("fails", 0)
     s.setdefault("fail_alerted", False)
     s.setdefault("pinned_id", None)
     s.setdefault("pin_bootstrap", False)
+    if not isinstance(s["samples"], list):
+        s["samples"] = []
     return s
 
 
 def save_state(s):
-    with open(STATE_FILE, "w") as f:
+    """Escribe el estado entero o nada (temporal + renombrado)."""
+    tmp = f"{STATE_FILE}.tmp"
+    with open(tmp, "w") as f:
         json.dump(s, f, indent=1)
+    os.replace(tmp, STATE_FILE)
 
 
 # ---------------- Telegram ----------------
@@ -238,7 +259,7 @@ def send_telegram(msg, retries=3):
     raise last
 
 
-def build_message(new_state, change_from, avg, last, btc, bch, initial=False, head=None):
+def build_message(new_state, avg, last, btc, bch, initial=False, head=None):
     diff_btc_day = abs(bch - btc) * MINER_THS
     if SHORT_MESSAGES:
         return f"⛏️ Mina {new_state}"
@@ -361,7 +382,7 @@ def main():
     new_state, changed = decide(state["current"], state["samples"])
     if changed:
         initial = state["current"] is None
-        msg = build_message(new_state, state["current"], avg, state["samples"], btc, bch, initial=initial)
+        msg = build_message(new_state, avg, state["samples"], btc, bch, initial=initial)
         print("AVISO:\n" + msg)
         if not dry:
             pin_recommendation(state, send_telegram(msg))
@@ -370,7 +391,7 @@ def main():
     elif state["current"] and not state.get("pin_bootstrap"):
         # Una sola vez: si ya habia recomendacion pero nunca se fijo nada,
         # se manda el estado actual y se fija, para tener el mensaje arriba.
-        msg = build_message(state["current"], None, avg, state["samples"], btc, bch,
+        msg = build_message(state["current"], avg, state["samples"], btc, bch,
                             head=f"⛏️ Estado actual: mina {state['current']}")
         print("FIJADO INICIAL:\n" + msg)
         if not dry:
